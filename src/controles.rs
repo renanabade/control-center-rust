@@ -57,6 +57,9 @@ pub struct Controle {
     /// emulação ativa agora ("Xbox 360"), ou vazio
     #[serde(default)]
     pub emulando: String,
+    /// o /dev/hidrawN (o atalho Mute + direcional lê os relatórios crus por ele)
+    #[serde(skip)]
+    pub hidraw: Option<PathBuf>,
 }
 
 fn ler(p: impl AsRef<Path>) -> Option<String> {
@@ -139,6 +142,10 @@ pub fn detectar() -> Vec<Controle> {
             id,
             evento,
             emulando: String::new(),
+            hidraw: std::fs::read_dir(pai.join("hidraw"))
+                .ok()
+                .and_then(|d| d.flatten().next())
+                .map(|e| PathBuf::from("/dev").join(e.file_name())),
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -211,6 +218,60 @@ pub fn pintar(c: &Controle, cor: (u8, u8, u8), intensidade: u8) -> bool {
     }
 }
 
+/// O que o atalho do controle pede.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Atalho {
+    /// "nenhuma" (DualSense puro), "xbox360" ou "ds4"
+    Modo(&'static str),
+    Automatico,
+}
+
+/// Lê um relatório de entrada do DualSense: (Mute segurado, direcional 0-8, 8 = solto).
+pub fn ler_relatorio(r: &[u8]) -> Option<(bool, u8)> {
+    // USB: relatório 0x01 de 64 bytes; Bluetooth: 0x31 com um byte a mais no começo
+    let base = match (r.first(), r.len()) {
+        (Some(0x01), n) if n >= 11 => 1,
+        (Some(0x31), n) if n >= 12 => 2,
+        _ => return None,
+    };
+    let dpad = r[base + 7] & 0x0f;
+    let mute = r[base + 9] & 0x04 != 0;
+    Some((mute, dpad))
+}
+
+/// Mute + ↑ DualSense · ← Xbox 360 · → PS4 · ↓ liga/desliga o automático (como no app do Windows).
+pub fn atalho_de(dpad: u8) -> Option<Atalho> {
+    match dpad {
+        0 => Some(Atalho::Modo("nenhuma")),
+        6 => Some(Atalho::Modo("xbox360")),
+        2 => Some(Atalho::Modo("ds4")),
+        4 => Some(Atalho::Automatico),
+        _ => None,
+    }
+}
+
+/// Lê o hidraw do DualSense até ele desconectar, mandando os atalhos apertados.
+fn vigiar_atalho(hidraw: PathBuf, tx: tokio::sync::mpsc::UnboundedSender<Atalho>) {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(&hidraw) else { return };
+    let mut buf = [0u8; 128];
+    let mut ultimo = 8;
+    let segurado = &crate::emulacao::ATALHO_SEGURADO;
+    while let Ok(n) = f.read(&mut buf) {
+        let Some((mute, dpad)) = ler_relatorio(&buf[..n]) else { continue };
+        segurado.store(mute, std::sync::atomic::Ordering::Relaxed);
+        if mute && dpad != ultimo {
+            if let Some(a) = atalho_de(dpad) {
+                if tx.send(a).is_err() {
+                    break;
+                }
+            }
+        }
+        ultimo = dpad;
+    }
+    segurado.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Uma emulação rodando: o modo e a tarefa (abortar a tarefa solta o controle).
 struct Emulacao {
     modo: crate::emulacao::Modo,
@@ -228,12 +289,26 @@ pub struct Gerente {
     pub erro: Arc<RwLock<Option<String>>>,
     acordar: tokio::sync::mpsc::UnboundedSender<()>,
     acordar_rx: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>>,
+    /// controles com o atalho sendo vigiado
+    vigiados: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    atalho_tx: tokio::sync::mpsc::UnboundedSender<Atalho>,
+    atalho_rx: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Atalho>>>>,
+    /// config mudada pelo atalho, para o serviço gravar
+    mudou_tx: tokio::sync::mpsc::UnboundedSender<Cfg>,
+    mudou_rx: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Cfg>>>>,
 }
 
 impl Gerente {
     pub fn new(cfg: Cfg) -> Gerente {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (atalho_tx, atalho_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mudou_tx, mudou_rx) = tokio::sync::mpsc::unbounded_channel();
         Gerente {
+            vigiados: Default::default(),
+            atalho_tx,
+            atalho_rx: Arc::new(tokio::sync::Mutex::new(Some(atalho_rx))),
+            mudou_tx,
+            mudou_rx: Arc::new(tokio::sync::Mutex::new(Some(mudou_rx))),
             cfg: Arc::new(RwLock::new(cfg)),
             lista: Arc::new(RwLock::new(Vec::new())),
             emulacoes: Default::default(),
@@ -262,6 +337,75 @@ impl Gerente {
             pintar(c, cor, cfg.intensidade);
         }
         let _ = self.acordar.send(());
+    }
+
+    /// As mudanças de config feitas pelo atalho do controle (o serviço grava).
+    pub async fn mudancas(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Cfg>> {
+        self.mudou_rx.lock().await.take()
+    }
+
+    /// Atalho do controle apertado. No automático com jogo aberto, a escolha vale para aquele jogo;
+    /// sem jogo, vira o modo geral e o automático desliga (como no app do Windows).
+    async fn ao_atalho(&self, a: Atalho) {
+        let mut cfg = self.cfg.read().await.clone();
+        let texto = match a {
+            Atalho::Automatico => {
+                cfg.automatico = !cfg.automatico;
+                if cfg.automatico { "Automático ligado".to_string() } else { "Automático desligado".to_string() }
+            }
+            Atalho::Modo(m) => {
+                let nome = crate::emulacao::Modo::de(m).map(|x| x.nome()).unwrap_or("DualSense");
+                match cfg.automatico.then_some(()).and(self.jogos.atual(&cfg.por_jogo).await) {
+                    Some(jogo) => {
+                        cfg.por_jogo.insert(jogo, m.to_string());
+                        format!("{nome} neste jogo")
+                    }
+                    None => {
+                        cfg.emulacao = m.to_string();
+                        cfg.automatico = false;
+                        nome.to_string()
+                    }
+                }
+            }
+        };
+        *self.cfg.write().await = cfg.clone();
+        let _ = self.mudou_tx.send(cfg.clone());
+        let _ = self.acordar.send(());
+        let _ = tokio::process::Command::new("notify-send")
+            .args(["-a", "Control Center", "-i", "input-gaming", "-t", "2500", "Controle", &texto])
+            .status()
+            .await;
+        // confirmação na luz: apaga e volta respirando (enquanto isso o controle virtual troca)
+        let lista: Vec<Controle> = self.lista.read().await.iter().filter(|c| c.tipo.tem_luz()).cloned().collect();
+        let (cor, int) = (cor_hex(&cfg.cor), cfg.intensidade);
+        for c in &lista {
+            pintar(c, cor, 0);
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for i in 1..=24 {
+            let x = i as f64 / 24.0;
+            let k = (1.0 - (std::f64::consts::PI * x).cos()) / 2.0;
+            for c in &lista {
+                pintar(c, cor, (int as f64 * k).round() as u8);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Começa a vigiar o atalho dos DualSense que acabaram de aparecer.
+    async fn vigiar_atalhos(&self, lista: &[Controle]) {
+        let mut v = self.vigiados.lock().await;
+        v.retain(|id| lista.iter().any(|c| &c.id == id));
+        for c in lista.iter().filter(|c| c.tipo == Tipo::DualSense) {
+            let Some(h) = c.hidraw.clone() else { continue };
+            if v.insert(c.id.clone()) {
+                let (tx, vig, id) = (self.atalho_tx.clone(), self.vigiados.clone(), c.id.clone());
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || vigiar_atalho(h, tx)).await;
+                    vig.lock().await.remove(&id);
+                });
+            }
+        }
     }
 
     /// A emulação que vale agora: a da regra do jogo aberto (modo automático) ou a escolhida no painel.
@@ -312,6 +456,14 @@ impl Gerente {
     pub async fn iniciar(&self) {
         let Some(mut acordar) = self.acordar_rx.lock().await.take() else { return };
         self.jogos.iniciar(self.acordar.clone());
+        if let Some(mut rx) = self.atalho_rx.lock().await.take() {
+            let eu = self.clone();
+            tokio::spawn(async move {
+                while let Some(a) = rx.recv().await {
+                    eu.ao_atalho(a).await;
+                }
+            });
+        }
         let eu = self.clone();
         tokio::spawn(async move {
             loop {
@@ -323,6 +475,7 @@ impl Gerente {
                     tokio::time::sleep(Duration::from_millis(800)).await;
                     pintar(c, cor_hex(&cfg.cor), cfg.intensidade);
                 }
+                eu.vigiar_atalhos(&novos).await;
                 *eu.lista.write().await = novos;
                 eu.acertar_emulacao().await;
                 // a cada 3 s, ou na hora quando muda o jogo em foco ou a configuração
@@ -343,6 +496,23 @@ mod testes {
         assert_eq!(tipo_de("054c", "09cc"), Tipo::DualShock4);
         assert_eq!(tipo_de("045e", "0b13"), Tipo::Xbox);
         assert_eq!(tipo_de("046d", "c52b"), Tipo::Outro);
+    }
+
+    #[test]
+    fn le_o_atalho_nos_relatorios() {
+        // USB: Mute segurado e direcional para a esquerda (6)
+        let mut usb = [0u8; 64];
+        usb[0] = 0x01;
+        usb[8] = 0x06;
+        usb[10] = 0x04;
+        assert_eq!(ler_relatorio(&usb), Some((true, 6)));
+        assert_eq!(atalho_de(6), Some(Atalho::Modo("xbox360")));
+        // Bluetooth: tudo um byte depois; direcional solto (8)
+        let mut bt = [0u8; 78];
+        bt[0] = 0x31;
+        bt[9] = 0x08;
+        assert_eq!(ler_relatorio(&bt), Some((false, 8)));
+        assert_eq!(ler_relatorio(&[0x05, 1, 2]), None);
     }
 
     #[test]

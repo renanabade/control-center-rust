@@ -12,6 +12,9 @@ use evdev::{
     InputEvent, InputId, KeyCode, UInputCode, UinputAbsSetup,
 };
 
+/// O Mute do DualSense está segurado: o direcional é do atalho, não do jogo.
+pub static ATALHO_SEGURADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Controles virtuais (uinput, inclusive os desta emulação) ficam aqui no sysfs; os de verdade, não.
 pub fn virtual_(sys: &std::path::Path) -> bool {
     std::fs::canonicalize(sys).map(|p| p.starts_with("/sys/devices/virtual")).unwrap_or(false)
@@ -167,7 +170,8 @@ impl Tradutor {
                     }
                     out
                 } else if HATS.contains(&e) {
-                    vec![InputEvent::new(EventType::ABSOLUTE.0, e.0, v.signum())]
+                    let v = if ATALHO_SEGURADO.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { v.signum() };
+                    vec![InputEvent::new(EventType::ABSOLUTE.0, e.0, v)]
                 } else {
                     vec![]
                 }

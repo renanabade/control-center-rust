@@ -1170,7 +1170,7 @@ impl App {
         let ie = EMULACOES.iter().position(|(k, _)| *k == cfg.emulacao).unwrap_or(0);
         let rot: Vec<String> = EMULACOES.iter().map(|(_, n)| n.to_string()).collect();
         let (ln, pos) = botoes(&t, &rot, Some(ie), Some(ie), self.fo(Linha::Emulacao));
-        out.push((vec![Line::raw(""), titulo_secao(&t, "Emulação  ·  como os jogos enxergam o controle"), ln], self.idx(Linha::Emulacao), pos, false));
+        out.push((vec![Line::raw(""), titulo_secao(&t, "Emulação  ·  no DualSense: segure Mute + ↑ DualSense · ← Xbox 360 · → PS4 · ↓ automático"), ln], self.idx(Linha::Emulacao), pos, false));
         let rot = if cfg.automatico { "󰔡  Automático por jogo" } else { "󰨙  Automático por jogo" };
         let (ln, pos) = botoes(&t, &[rot.into()], Some(0), cfg.automatico.then_some(0), self.fo(Linha::Automatico));
         out.push((vec![ln], self.idx(Linha::Automatico), pos, false));

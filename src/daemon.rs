@@ -508,6 +508,15 @@ pub async fn rodar() -> Result<()> {
 
     crate::agenda::iniciar(Arc::clone(&svc));
     svc.controles.iniciar().await;
+    if let Some(mut rx) = svc.controles.mudancas().await {
+        let svc = Arc::clone(&svc);
+        tokio::spawn(async move {
+            while let Some(c) = rx.recv().await {
+                svc.config.write().await.controles = c;
+                svc.salvar().await;
+            }
+        });
+    }
 
     // a primeira busca, logo no início
     {

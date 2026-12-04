@@ -75,6 +75,15 @@ impl Vigia {
         e.recentes.iter().filter(|j| e.abertas.contains(&j.classe)).find_map(|j| regras.get(&j.classe).cloned())
     }
 
+    /// O jogo de agora: a janela em foco, se não for um app comum; senão, o último com regra ainda aberto.
+    pub async fn atual(&self, regras: &std::collections::BTreeMap<String, String>) -> Option<String> {
+        let e = self.estado.read().await;
+        if !ignorar(&e.foco) {
+            return Some(e.foco.clone());
+        }
+        e.recentes.iter().find(|j| e.abertas.contains(&j.classe) && regras.contains_key(&j.classe)).map(|j| j.classe.clone())
+    }
+
     /// Ouve o Hyprland (reconecta se ele reiniciar). `avisar` é chamado a cada mudança.
     pub fn iniciar(&self, avisar: tokio::sync::mpsc::UnboundedSender<()>) {
         let eu = self.clone();
