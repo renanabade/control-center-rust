@@ -419,7 +419,6 @@ dependencies = [
  "cbc",
  "clap",
  "crc32fast",
- "crossterm",
  "dirs",
  "ecb",
  "futures",
