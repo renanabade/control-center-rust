@@ -63,6 +63,9 @@ pub struct Painel {
     /// avisos para o usuário (ex.: "porta 6666 bloqueada pelo firewall")
     pub avisos: Vec<String>,
     pub controles: Vec<crate::controles::Controle>,
+    /// janelas usadas há pouco (para criar regras do modo automático)
+    #[serde(default)]
+    pub jogos: Vec<crate::jogos::Janela>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

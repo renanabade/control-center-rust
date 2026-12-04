@@ -209,8 +209,13 @@ impl Servico {
             config: self.config.read().await.clone(),
             redes: self.redes.read().await.clone(),
             login: self.login.lock().await.clone(),
-            avisos: avisos_sistema(),
+            avisos: {
+                let mut v = avisos_sistema();
+                v.extend(self.controles.erro.read().await.clone());
+                v
+            },
             controles: self.controles.lista().await,
+            jogos: self.controles.jogos.estado().await.recentes,
         }
     }
 

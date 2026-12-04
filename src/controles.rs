@@ -51,6 +51,12 @@ pub struct Controle {
     pub luz_ok: bool,
     /// identificador estável enquanto estiver conectado
     pub id: String,
+    /// o /dev/input/eventN principal (o que a emulação prende)
+    #[serde(skip)]
+    pub evento: Option<PathBuf>,
+    /// emulação ativa agora ("Xbox 360"), ou vazio
+    #[serde(default)]
+    pub emulando: String,
 }
 
 fn ler(p: impl AsRef<Path>) -> Option<String> {
@@ -87,6 +93,10 @@ pub fn detectar() -> Vec<Controle> {
             continue;
         }
         let base = e.path();
+        // controles virtuais (os da própria emulação, os da Steam...)
+        if crate::emulacao::virtual_(&base) {
+            continue;
+        }
         let nome = ler(base.join("name")).unwrap_or_default();
         // cada controle cria várias entradas (sensores de movimento, touchpad): só a principal interessa
         if nome.contains("Motion Sensors") || nome.contains("Touchpad") || nome.contains("Consumer Control") {
@@ -112,7 +122,24 @@ pub fn detectar() -> Vec<Controle> {
         let (bateria, carregando) = bateria_de(&pai);
         let luz = if tipo.tem_luz() { luz_de(&pai) } else { vec![] };
         let luz_ok = !luz.is_empty() && luz.iter().all(|f| escrevivel(f));
-        out.push(Controle { tipo, nome: tipo.nome().to_string(), conexao, bateria, carregando, luz, luz_ok, id });
+        let evento = std::fs::read_dir(&base).ok().and_then(|d| {
+            d.flatten()
+                .map(|x| x.file_name().to_string_lossy().to_string())
+                .find(|n| n.starts_with("event"))
+                .map(|n| PathBuf::from("/dev/input").join(n))
+        });
+        out.push(Controle {
+            tipo,
+            nome: tipo.nome().to_string(),
+            conexao,
+            bateria,
+            carregando,
+            luz,
+            luz_ok,
+            id,
+            evento,
+            emulando: String::new(),
+        });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
@@ -184,20 +211,48 @@ pub fn pintar(c: &Controle, cor: (u8, u8, u8), intensidade: u8) -> bool {
     }
 }
 
-/// Mantém a lista de controles e a cor deles em dia.
+/// Uma emulação rodando: o modo e a tarefa (abortar a tarefa solta o controle).
+struct Emulacao {
+    modo: crate::emulacao::Modo,
+    tarefa: tokio::task::JoinHandle<()>,
+}
+
+/// Mantém a lista de controles, a cor deles e a emulação em dia.
 #[derive(Clone)]
 pub struct Gerente {
     cfg: Arc<RwLock<Cfg>>,
     lista: Arc<RwLock<Vec<Controle>>>,
+    emulacoes: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Emulacao>>>,
+    pub jogos: crate::jogos::Vigia,
+    /// último erro da emulação (ex.: sem permissão), para o painel mostrar
+    pub erro: Arc<RwLock<Option<String>>>,
+    acordar: tokio::sync::mpsc::UnboundedSender<()>,
+    acordar_rx: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>>,
 }
 
 impl Gerente {
     pub fn new(cfg: Cfg) -> Gerente {
-        Gerente { cfg: Arc::new(RwLock::new(cfg)), lista: Arc::new(RwLock::new(Vec::new())) }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Gerente {
+            cfg: Arc::new(RwLock::new(cfg)),
+            lista: Arc::new(RwLock::new(Vec::new())),
+            emulacoes: Default::default(),
+            jogos: Default::default(),
+            erro: Default::default(),
+            acordar: tx,
+            acordar_rx: Arc::new(tokio::sync::Mutex::new(Some(rx))),
+        }
     }
 
     pub async fn lista(&self) -> Vec<Controle> {
-        self.lista.read().await.clone()
+        let mut l = self.lista.read().await.clone();
+        let em = self.emulacoes.lock().await;
+        for c in &mut l {
+            if let Some(e) = em.get(&c.id).filter(|e| !e.tarefa.is_finished()) {
+                c.emulando = e.modo.nome().to_string();
+            }
+        }
+        l
     }
 
     pub async fn aplicar_config(&self, cfg: &Cfg) {
@@ -206,10 +261,57 @@ impl Gerente {
         for c in self.lista.read().await.iter().filter(|c| c.tipo.tem_luz()) {
             pintar(c, cor, cfg.intensidade);
         }
+        let _ = self.acordar.send(());
     }
 
-    /// Vigia os controles: quem acabou de conectar ganha a cor escolhida.
+    /// A emulação que vale agora: a da regra do jogo aberto (modo automático) ou a escolhida no painel.
+    async fn modo_desejado(&self) -> Option<crate::emulacao::Modo> {
+        let cfg = self.cfg.read().await.clone();
+        let nome = match cfg.automatico {
+            true => self.jogos.modo_por_regra(&cfg.por_jogo).await.unwrap_or(cfg.emulacao),
+            false => cfg.emulacao,
+        };
+        crate::emulacao::Modo::de(&nome)
+    }
+
+    /// Começa, troca ou para a emulação de cada controle conforme o modo desejado.
+    async fn acertar_emulacao(&self) {
+        let modo = self.modo_desejado().await;
+        let lista = self.lista.read().await.clone();
+        let mut em = self.emulacoes.lock().await;
+        // quem desconectou, terminou com erro ou está no modo errado: para
+        em.retain(|id, e| {
+            let c = lista.iter().find(|c| &c.id == id);
+            let certo = c.is_some() && Some(e.modo) == modo && !e.tarefa.is_finished();
+            if !certo {
+                e.tarefa.abort();
+            }
+            certo
+        });
+        let Some(modo) = modo else { return };
+        for c in lista.iter().filter(|c| modo.serve_para(c.tipo)) {
+            if em.contains_key(&c.id) {
+                continue;
+            }
+            let Some(ev) = c.evento.clone() else { continue };
+            let (tipo, erro) = (c.tipo, self.erro.clone());
+            let tarefa = tokio::spawn(async move {
+                if let Err(e) = crate::emulacao::emular(ev, tipo, modo).await {
+                    // controle desconectado é normal; o resto o painel mostra
+                    if e.raw_os_error() != Some(19) {
+                        *erro.write().await = Some(format!("Emulação: {e}"));
+                    }
+                }
+            });
+            *self.erro.write().await = None;
+            em.insert(c.id.clone(), Emulacao { modo, tarefa });
+        }
+    }
+
+    /// Vigia os controles: quem acabou de conectar ganha a cor escolhida e a emulação.
     pub async fn iniciar(&self) {
+        let Some(mut acordar) = self.acordar_rx.lock().await.take() else { return };
+        self.jogos.iniciar(self.acordar.clone());
         let eu = self.clone();
         tokio::spawn(async move {
             loop {
@@ -222,7 +324,9 @@ impl Gerente {
                     pintar(c, cor_hex(&cfg.cor), cfg.intensidade);
                 }
                 *eu.lista.write().await = novos;
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                eu.acertar_emulacao().await;
+                // a cada 3 s, ou na hora quando muda o jogo em foco ou a configuração
+                let _ = tokio::time::timeout(Duration::from_secs(3), acordar.recv()).await;
             }
         });
     }

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Control Center
+Comment=Lâmpadas, cenas, telas e controles
+Exec=float-tui control-center
+Icon=preferences-system
+Terminal=false
+Categories=Settings;

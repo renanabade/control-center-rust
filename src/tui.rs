@@ -180,6 +180,10 @@ enum Linha {
     Intensidade,
     Emulacao,
     Automatico,
+    /// regra do modo automático (índice em `por_jogo`)
+    Regra(usize),
+    /// janela usada há pouco, sem regra ainda
+    Recente(usize),
     PermissaoLuz,
     Conta,
     LampadaCfg(usize),
@@ -286,6 +290,10 @@ impl App {
             }
             3 => {
                 let mut v = vec![Cor, Intensidade, Emulacao, Automatico];
+                if self.p.config.controles.automatico {
+                    v.extend((0..self.p.config.controles.por_jogo.len()).map(Regra));
+                    v.extend((0..self.recentes_sem_regra().len()).map(Recente));
+                }
                 if self.p.controles.iter().any(|c| c.tipo.tem_luz() && !c.luz_ok) {
                     v.push(PermissaoLuz);
                 }
@@ -298,6 +306,21 @@ impl App {
                 v
             }
         }
+    }
+
+    fn recentes_sem_regra(&self) -> Vec<crate::jogos::Janela> {
+        self.p.jogos.iter().filter(|j| !self.p.config.controles.por_jogo.contains_key(&j.classe)).cloned().collect()
+    }
+
+    /// (classe, emulação) da n-ésima regra.
+    fn regra(&self, i: usize) -> Option<(String, String)> {
+        self.p.config.controles.por_jogo.iter().nth(i).map(|(a, b)| (a.clone(), b.clone()))
+    }
+
+    /// Título conhecido de uma classe (o da janela vista por último).
+    fn titulo_de(&self, classe: &str) -> String {
+        let t = self.p.jogos.iter().find(|j| j.classe == classe).map(|j| j.titulo.clone()).unwrap_or_default();
+        if t.is_empty() { classe.to_string() } else { t }
     }
 
     fn avisar(&mut self, msg: impl Into<String>, erro: bool) {
@@ -443,6 +466,14 @@ impl App {
                 self.p.config.controles.emulacao = EMULACOES[(i + delta).rem_euclid(3) as usize].0.into();
                 self.salvar().await;
             }
+            Linha::Regra(i) => {
+                if let Some((classe, modo)) = self.regra(i) {
+                    let k = EMULACOES.iter().position(|(m, _)| *m == modo).unwrap_or(0) as i32;
+                    let novo = EMULACOES[(k + delta).rem_euclid(3) as usize].0.to_string();
+                    self.p.config.controles.por_jogo.insert(classe, novo);
+                    self.salvar().await;
+                }
+            }
             _ => {}
         }
     }
@@ -563,6 +594,18 @@ impl App {
                 self.p.config.controles.automatico = !self.p.config.controles.automatico;
                 self.salvar().await;
             }
+            Linha::Recente(i) => {
+                if let Some(j) = self.recentes_sem_regra().get(i).cloned() {
+                    self.p.config.controles.por_jogo.insert(j.classe.clone(), "xbox360".into());
+                    self.salvar().await;
+                    self.avisar(format!("{}: Xbox 360 (←→ muda)", self.titulo_de(&j.classe)), false);
+                    // o foco vai para a regra nova
+                    let pos = self.p.config.controles.por_jogo.keys().position(|c| *c == j.classe);
+                    if let Some(k) = pos.and_then(|r| self.idx(Linha::Regra(r))) {
+                        self.foco = k;
+                    }
+                }
+            }
             Linha::PermissaoLuz => {
                 let ok = privilegiado(REGRA_LUZ).await;
                 self.avisar(if ok { "Pronto: desconecte e conecte o controle de novo" } else { "Cancelado" }, !ok);
@@ -615,6 +658,13 @@ impl App {
             (Linha::CenaItem(i), 'd') => {
                 let pergunta = format!("Remover a cena \"{}\"?", self.p.config.cenas[i].nome);
                 self.modal = Some(Modal::Confirmar { pergunta, acao: Confirma::RemoverCena(i) });
+            }
+            (Linha::Regra(i), 'd') => {
+                if let Some((classe, _)) = self.regra(i) {
+                    self.p.config.controles.por_jogo.remove(&classe);
+                    self.salvar().await;
+                    self.foco = self.foco.min(self.linhas().len().saturating_sub(1));
+                }
             }
             (Linha::AgendaItem(i), 'e') => self.ativar(Linha::AgendaItem(i)).await,
             (Linha::AgendaItem(i), 'd') => {
@@ -1086,6 +1136,10 @@ impl App {
                     Span::styled(format!("{icone}  {:<14}", c.nome), Style::default().fg(t.texto).add_modifier(Modifier::BOLD)),
                     Span::styled(format!("{:<11}", c.conexao), Style::default().fg(t.fraco)),
                     Span::styled(bat, Style::default().fg(t.verde)),
+                    Span::styled(
+                        if c.emulando.is_empty() { String::new() } else { format!("   → jogos veem um {}", c.emulando) },
+                        Style::default().fg(t.destaque),
+                    ),
                 ])],
                 None,
                 vec![],
@@ -1120,6 +1174,27 @@ impl App {
         let rot = if cfg.automatico { "󰔡  Automático por jogo" } else { "󰨙  Automático por jogo" };
         let (ln, pos) = botoes(&t, &[rot.into()], Some(0), cfg.automatico.then_some(0), self.fo(Linha::Automatico));
         out.push((vec![ln], self.idx(Linha::Automatico), pos, false));
+        if cfg.automatico {
+            let regras: Vec<(String, String)> = cfg.por_jogo.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+            if regras.is_empty() {
+                out.push((vec![Line::from(Span::styled("  Abra o jogo uma vez: ele aparece aqui embaixo para escolher a emulação.", Style::default().fg(t.fraco)))], None, vec![], false));
+            }
+            for (i, (classe, modo)) in regras.iter().enumerate() {
+                let l = Linha::Regra(i);
+                let m = EMULACOES.iter().find(|(k, _)| k == modo).map(|(_, n)| *n).unwrap_or("Nenhuma");
+                let nome: String = self.titulo_de(classe).chars().take(30).collect();
+                out.push((vec![item_lista(&t, self.fo(l), format!("{nome:<32}"), format!("◂ {m} ▸   (d remove)"))], self.idx(l), vec![], false));
+            }
+            let rec = self.recentes_sem_regra();
+            if !rec.is_empty() {
+                out.push((vec![titulo_secao(&t, "  Usados há pouco  ·  Enter cria a regra")], None, vec![], false));
+            }
+            for (i, j) in rec.iter().enumerate() {
+                let l = Linha::Recente(i);
+                let nome: String = if j.titulo.is_empty() { j.classe.clone() } else { j.titulo.chars().take(30).collect() };
+                out.push((vec![item_lista(&t, self.fo(l), format!("+ {nome:<30}"), j.classe.clone())], self.idx(l), vec![], false));
+            }
+        }
         if self.idx(Linha::PermissaoLuz).is_some() {
             let (ln, pos) = botoes(&t, &["󰌾  Permitir mudar a luz (pede a senha uma vez)".into()], Some(0), None, self.fo(Linha::PermissaoLuz));
             out.push((vec![Line::raw(""), ln], self.idx(Linha::PermissaoLuz), pos, false));
