@@ -115,6 +115,31 @@ pub struct Controles {
     pub automatico: bool,
     /// classe da janela (ou id do jogo da Steam) → emulação
     pub por_jogo: std::collections::BTreeMap<String, String>,
+    /// uma cor para cada modo (a de `cor` vale no DualSense puro)
+    pub cor_por_modo: bool,
+    pub cor_xbox360: String,
+    pub cor_ps4: String,
+    /// LED de jogador (o do meio) aceso
+    pub leds_jogador: bool,
+}
+
+impl Controles {
+    /// A cor da barra no modo dado ("nenhuma", "xbox360", "ds4").
+    pub fn cor_do_modo(&self, modo: &str) -> &str {
+        match (self.cor_por_modo, modo) {
+            (true, "xbox360") => &self.cor_xbox360,
+            (true, "ds4") => &self.cor_ps4,
+            _ => &self.cor,
+        }
+    }
+
+    pub fn cor_do_modo_mut(&mut self, modo: &str) -> &mut String {
+        match (self.cor_por_modo, modo) {
+            (true, "xbox360") => &mut self.cor_xbox360,
+            (true, "ds4") => &mut self.cor_ps4,
+            _ => &mut self.cor,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -168,6 +193,12 @@ impl Config {
         }
         if self.controles.intensidade == 0 {
             self.controles.intensidade = 100;
+        }
+        if self.controles.cor_xbox360.is_empty() {
+            self.controles.cor_xbox360 = "#00c040".into();
+        }
+        if self.controles.cor_ps4.is_empty() {
+            self.controles.cor_ps4 = "#ff2020".into();
         }
         if self.controles.emulacao.is_empty() {
             self.controles.emulacao = "nenhuma".into();

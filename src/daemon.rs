@@ -216,6 +216,7 @@ impl Servico {
             },
             controles: self.controles.lista().await,
             jogos: self.controles.jogos.estado().await.recentes,
+            modo_controle: self.controles.modo_nome().await,
         }
     }
 

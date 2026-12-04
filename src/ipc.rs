@@ -66,6 +66,9 @@ pub struct Painel {
     /// janelas usadas há pouco (para criar regras do modo automático)
     #[serde(default)]
     pub jogos: Vec<crate::jogos::Janela>,
+    /// modo dos controles que vale agora ("nenhuma", "xbox360", "ds4")
+    #[serde(default)]
+    pub modo_controle: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

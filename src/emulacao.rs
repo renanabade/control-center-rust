@@ -184,7 +184,7 @@ impl Tradutor {
 
 /// Roda a emulação de um controle até ele desconectar ou a tarefa ser cancelada.
 /// Soltar a tarefa (abort) desfaz tudo: o controle virtual some e o de verdade volta a ser dos jogos.
-pub async fn emular(evento: PathBuf, tipo: crate::controles::Tipo, modo: Modo) -> std::io::Result<()> {
+pub async fn emular(evento: PathBuf, touchpad: Option<PathBuf>, tipo: crate::controles::Tipo, modo: Modo) -> std::io::Result<()> {
     let mut real = Device::open(&evento)?;
     let faixas: HashMap<u16, Faixa> =
         real.get_absinfo()?.map(|(c, i)| (c.0, Faixa(i.minimum(), i.maximum()))).collect();
@@ -193,6 +193,14 @@ pub async fn emular(evento: PathBuf, tipo: crate::controles::Tipo, modo: Modo) -
     let virt = criar_virtual(modo)?;
     real.grab()?;
     let mut real = real.into_event_stream()?;
+    // o touchpad também fica preso (senão vira mouse no desktop); o clique dele vira Back no Xbox 360, como no DSX
+    let mut touch = match touchpad.map(Device::open) {
+        Some(Ok(mut t)) => {
+            let _ = t.grab();
+            t.into_event_stream().ok()
+        }
+        _ => None,
+    };
     let mut virt = virt.into_event_stream()?;
     // vibração: efeito do controle virtual → efeito enviado ao de verdade
     let mut efeitos: HashMap<i16, FFEffect> = HashMap::new();
@@ -209,6 +217,18 @@ pub async fn emular(evento: PathBuf, tipo: crate::controles::Tipo, modo: Modo) -
                     }
                 } else {
                     lote.extend(trad.traduzir(ev));
+                }
+            }
+            ev = async { touch.as_mut().unwrap().next_event().await }, if touch.is_some() => {
+                match ev {
+                    Ok(ev) => {
+                        if let EventSummary::Key(_, KeyCode::BTN_LEFT, v) = ev.destructure() {
+                            if modo == Modo::Xbox360 {
+                                virt.device_mut().emit(&[InputEvent::new(EventType::KEY.0, KeyCode::BTN_SELECT.0, v)])?;
+                            }
+                        }
+                    }
+                    Err(_) => touch = None,
                 }
             }
             ev = virt.next_event() => {

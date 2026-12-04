@@ -177,7 +177,9 @@ enum Linha {
     TelaNotebook,
     Monitor(usize),
     Cor,
+    CorPorModo,
     Intensidade,
+    LedsJogador,
     Emulacao,
     Automatico,
     /// regra do modo automático (índice em `por_jogo`)
@@ -289,7 +291,7 @@ impl App {
                 v
             }
             3 => {
-                let mut v = vec![Cor, Intensidade, Emulacao, Automatico];
+                let mut v = vec![Cor, CorPorModo, Intensidade, LedsJogador, Emulacao, Automatico];
                 if self.p.config.controles.automatico {
                     v.extend((0..self.p.config.controles.por_jogo.len()).map(Regra));
                     v.extend((0..self.recentes_sem_regra().len()).map(Recente));
@@ -578,17 +580,26 @@ impl App {
                 }
             }
             Linha::Cor => {
+                let modo = self.p.modo_controle.clone();
                 if self.sub == CORES.len() {
                     self.modal = Some(Modal::Texto {
                         titulo: "Cor da luz dos controles".into(),
                         dica: "Em hexa, como #e5383b".into(),
-                        valor: self.p.config.controles.cor.clone(),
+                        valor: self.p.config.controles.cor_do_modo(&modo).to_string(),
                         destino: Destino::CorHex,
                     });
                 } else {
-                    self.p.config.controles.cor = CORES[self.sub].1.into();
+                    *self.p.config.controles.cor_do_modo_mut(&modo) = CORES[self.sub].1.into();
                     self.salvar().await;
                 }
+            }
+            Linha::CorPorModo => {
+                self.p.config.controles.cor_por_modo = !self.p.config.controles.cor_por_modo;
+                self.salvar().await;
+            }
+            Linha::LedsJogador => {
+                self.p.config.controles.leds_jogador = !self.p.config.controles.leds_jogador;
+                self.salvar().await;
             }
             Linha::Automatico => {
                 self.p.config.controles.automatico = !self.p.config.controles.automatico;
@@ -745,7 +756,8 @@ impl App {
                     self.avisar("Cor inválida: use #rrggbb", true);
                     return false;
                 }
-                self.p.config.controles.cor = h;
+                let modo = self.p.modo_controle.clone();
+                *self.p.config.controles.cor_do_modo_mut(&modo) = h;
             }
         }
         self.salvar().await;
@@ -1147,9 +1159,10 @@ impl App {
             ));
         }
         let cfg = &self.p.config.controles;
-        let atual = CORES.iter().position(|(_, h)| h.eq_ignore_ascii_case(&cfg.cor));
+        let cor_atual = cfg.cor_do_modo(&self.p.modo_controle);
+        let atual = CORES.iter().position(|(_, h)| h.eq_ignore_ascii_case(cor_atual));
         let mut rot: Vec<String> = CORES.iter().map(|(n, _)| format!("● {n}")).collect();
-        rot.push(format!("Outra… {}", if atual.is_none() { cfg.cor.as_str() } else { "" }));
+        rot.push(format!("Outra… {}", if atual.is_none() { cor_atual } else { "" }));
         let (mut ln, pos) = botoes(&t, &rot, Some(self.sub_de(Linha::Cor)), Some(atual.unwrap_or(CORES.len())), self.fo(Linha::Cor));
         // a bolinha de cada botão na própria cor
         for (i, (_, h)) in CORES.iter().enumerate() {
@@ -1159,13 +1172,25 @@ impl App {
                 }
             }
         }
-        out.push((vec![Line::raw(""), titulo_secao(&t, "Luz dos controles PlayStation"), ln], self.idx(Linha::Cor), pos, false));
+        let nome_modo = match self.p.modo_controle.as_str() {
+            "xbox360" => "Xbox 360",
+            "ds4" => "PS4",
+            _ => "DualSense",
+        };
+        let tit = if cfg.cor_por_modo { format!("Luz no modo {nome_modo}  ·  cada modo tem a sua cor") } else { "Luz dos controles PlayStation".to_string() };
+        out.push((vec![Line::raw(""), titulo_secao(&t, &tit), ln], self.idx(Linha::Cor), pos, false));
+        let rot = if cfg.cor_por_modo { "󰔡  Uma cor para cada modo" } else { "󰨙  Uma cor para cada modo" };
+        let (ln, pos) = botoes(&t, &[rot.into()], Some(0), cfg.cor_por_modo.then_some(0), self.fo(Linha::CorPorModo));
+        out.push((vec![ln], self.idx(Linha::CorPorModo), pos, false));
         out.push((
             vec![linha_barra(&t, "  Intensidade", cfg.intensidade as f64 / 100.0, format!("{}%", cfg.intensidade), area.width, self.fo(Linha::Intensidade))],
             self.idx(Linha::Intensidade),
             vec![],
             true,
         ));
+        let rot = if cfg.leds_jogador { "󰔡  LED de jogador aceso" } else { "󰨙  LED de jogador aceso" };
+        let (ln, pos) = botoes(&t, &[rot.into()], Some(0), cfg.leds_jogador.then_some(0), self.fo(Linha::LedsJogador));
+        out.push((vec![ln], self.idx(Linha::LedsJogador), pos, false));
 
         let ie = EMULACOES.iter().position(|(k, _)| *k == cfg.emulacao).unwrap_or(0);
         let rot: Vec<String> = EMULACOES.iter().map(|(_, n)| n.to_string()).collect();

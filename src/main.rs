@@ -6,6 +6,7 @@ mod agenda;
 mod config;
 mod controles;
 mod daemon;
+mod dualsense;
 mod emulacao;
 mod ipc;
 mod jogos;

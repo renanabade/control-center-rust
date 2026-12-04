@@ -57,9 +57,12 @@ pub struct Controle {
     /// emulação ativa agora ("Xbox 360"), ou vazio
     #[serde(default)]
     pub emulando: String,
-    /// o /dev/hidrawN (o atalho Mute + direcional lê os relatórios crus por ele)
+    /// o /dev/hidrawN (atalho, luz e LEDs do DualSense vão direto por ele)
     #[serde(skip)]
     pub hidraw: Option<PathBuf>,
+    /// o /dev/input/eventN do touchpad (o clique vira Back no Xbox 360)
+    #[serde(skip)]
+    pub touchpad: Option<PathBuf>,
 }
 
 fn ler(p: impl AsRef<Path>) -> Option<String> {
@@ -123,8 +126,16 @@ pub fn detectar() -> Vec<Controle> {
             continue;
         }
         let (bateria, carregando) = bateria_de(&pai);
-        let luz = if tipo.tem_luz() { luz_de(&pai) } else { vec![] };
-        let luz_ok = !luz.is_empty() && luz.iter().all(|f| escrevivel(f));
+        let luz = if tipo == Tipo::DualShock4 { luz_de(&pai) } else { vec![] };
+        let hidraw = std::fs::read_dir(pai.join("hidraw"))
+            .ok()
+            .and_then(|d| d.flatten().next())
+            .map(|e| PathBuf::from("/dev").join(e.file_name()));
+        // o DualSense recebe a luz pelo hidraw (como no Windows); o DualShock 4, pelos LEDs do kernel
+        let luz_ok = match tipo {
+            Tipo::DualSense => hidraw.as_deref().is_some_and(escrevivel),
+            _ => !luz.is_empty() && luz.iter().all(|f| escrevivel(f)),
+        };
         let evento = std::fs::read_dir(&base).ok().and_then(|d| {
             d.flatten()
                 .map(|x| x.file_name().to_string_lossy().to_string())
@@ -142,14 +153,27 @@ pub fn detectar() -> Vec<Controle> {
             id,
             evento,
             emulando: String::new(),
-            hidraw: std::fs::read_dir(pai.join("hidraw"))
-                .ok()
-                .and_then(|d| d.flatten().next())
-                .map(|e| PathBuf::from("/dev").join(e.file_name())),
+            hidraw,
+            touchpad: touchpad_de(&pai),
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// O touchpad é uma entrada à parte do mesmo controle.
+fn touchpad_de(pai: &Path) -> Option<PathBuf> {
+    std::fs::read_dir("/sys/class/input").ok()?.flatten().find_map(|e| {
+        let b = e.path();
+        let nome = ler(b.join("name"))?;
+        if !nome.ends_with("Touchpad") || hid_pai(&b.join("device")).as_deref() != Some(pai) {
+            return None;
+        }
+        std::fs::read_dir(&b).ok()?.flatten().find_map(|x| {
+            let n = x.file_name().to_string_lossy().to_string();
+            n.starts_with("event").then(|| PathBuf::from("/dev/input").join(n))
+        })
+    })
 }
 
 fn escrevivel(p: &Path) -> bool {
@@ -251,15 +275,22 @@ pub fn atalho_de(dpad: u8) -> Option<Atalho> {
 }
 
 /// Lê o hidraw do DualSense até ele desconectar, mandando os atalhos apertados.
-fn vigiar_atalho(hidraw: PathBuf, tx: tokio::sync::mpsc::UnboundedSender<Atalho>) {
+fn vigiar_atalho(hidraw: PathBuf, tx: tokio::sync::mpsc::UnboundedSender<Atalho>, saida: Arc<std::sync::Mutex<Saida>>, aviso: tokio::sync::watch::Sender<u64>) {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(&hidraw) else { return };
     let mut buf = [0u8; 128];
     let mut ultimo = 8;
+    let mut mute_antes = false;
     let segurado = &crate::emulacao::ATALHO_SEGURADO;
     while let Ok(n) = f.read(&mut buf) {
         let Some((mute, dpad)) = ler_relatorio(&buf[..n]) else { continue };
         segurado.store(mute, std::sync::atomic::Ordering::Relaxed);
+        if mute != mute_antes {
+            // o driver acende o LED do Mute a cada aperto: reenvia na hora, com ele apagado
+            mute_antes = mute;
+            saida.lock().unwrap().forcar = true;
+            aviso.send_modify(|x| *x += 1);
+        }
         if mute && dpad != ultimo {
             if let Some(a) = atalho_de(dpad) {
                 if tx.send(a).is_err() {
@@ -270,6 +301,19 @@ fn vigiar_atalho(hidraw: PathBuf, tx: tokio::sync::mpsc::UnboundedSender<Atalho>
         ultimo = dpad;
     }
     segurado.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// O que o escritor do DualSense precisa saber além da config.
+#[derive(Default)]
+pub struct Saida {
+    /// começo da última troca de modo (a barra apaga e volta respirando)
+    trans: Option<std::time::Instant>,
+    /// vibração curta do atalho até aqui
+    vibrar_ate: Option<std::time::Instant>,
+    /// manda mesmo no DualSense puro com jogo aberto (conexão, aperto do Mute, mudança na config)
+    forcar: bool,
+    /// modo de antes, para saber quando ele muda
+    ultimo_modo: Option<String>,
 }
 
 /// Uma emulação rodando: o modo e a tarefa (abortar a tarefa solta o controle).
@@ -293,6 +337,9 @@ pub struct Gerente {
     vigiados: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     atalho_tx: tokio::sync::mpsc::UnboundedSender<Atalho>,
     atalho_rx: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Atalho>>>>,
+    /// estado da saída do DualSense e o aviso para os escritores mandarem agora
+    saida: Arc<std::sync::Mutex<Saida>>,
+    aviso: Arc<tokio::sync::watch::Sender<u64>>,
     /// config mudada pelo atalho, para o serviço gravar
     mudou_tx: tokio::sync::mpsc::UnboundedSender<Cfg>,
     mudou_rx: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Cfg>>>>,
@@ -304,6 +351,8 @@ impl Gerente {
         let (atalho_tx, atalho_rx) = tokio::sync::mpsc::unbounded_channel();
         let (mudou_tx, mudou_rx) = tokio::sync::mpsc::unbounded_channel();
         Gerente {
+            saida: Default::default(),
+            aviso: Arc::new(tokio::sync::watch::channel(0).0),
             vigiados: Default::default(),
             atalho_tx,
             atalho_rx: Arc::new(tokio::sync::Mutex::new(Some(atalho_rx))),
@@ -332,11 +381,86 @@ impl Gerente {
 
     pub async fn aplicar_config(&self, cfg: &Cfg) {
         *self.cfg.write().await = cfg.clone();
-        let cor = cor_hex(&cfg.cor);
-        for c in self.lista.read().await.iter().filter(|c| c.tipo.tem_luz()) {
+        self.pintar_ds4().await;
+        self.mandar_luz(true);
+        let _ = self.acordar.send(());
+    }
+
+    /// Avisa os escritores do DualSense para mandarem a saída agora.
+    fn mandar_luz(&self, forcar: bool) {
+        if forcar {
+            self.saida.lock().unwrap().forcar = true;
+        }
+        self.aviso.send_modify(|x| *x += 1);
+    }
+
+    /// DualShock 4: a luz vai pelos LEDs do kernel, na cor do modo de agora.
+    async fn pintar_ds4(&self) {
+        let cfg = self.cfg.read().await.clone();
+        let modo = self.modo_nome().await;
+        let cor = cor_hex(cfg.cor_do_modo(&modo));
+        for c in self.lista.read().await.iter().filter(|c| c.tipo == Tipo::DualShock4) {
             pintar(c, cor, cfg.intensidade);
         }
-        let _ = self.acordar.send(());
+    }
+
+    /// O modo que vale agora: "nenhuma", "xbox360" ou "ds4".
+    pub async fn modo_nome(&self) -> String {
+        self.modo_desejado().await.map(|m| match m {
+            crate::emulacao::Modo::Xbox360 => "xbox360".to_string(),
+            crate::emulacao::Modo::Ds4 => "ds4".to_string(),
+        }).unwrap_or_else(|| "nenhuma".into())
+    }
+
+    /// Escreve a saída de um DualSense até ele desconectar: na conexão, a cada segundo (senão a Steam e o driver
+    /// cobrem a cor), na hora de cada mudança e a ~30 quadros/s durante a transição.
+    async fn escrever_dualsense(&self, hidraw: PathBuf, bluetooth: bool) {
+        let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&hidraw) else { return };
+        let mut aviso = self.aviso.subscribe();
+        let (mut seq, mut primeiro, mut parar_vibracao) = (0u8, true, false);
+        loop {
+            let espera = {
+                let s = self.saida.lock().unwrap();
+                let agora = std::time::Instant::now();
+                if s.trans.is_some_and(|t| t.elapsed() < crate::dualsense::TRANSICAO) {
+                    Duration::from_millis(33)
+                } else if let Some(v) = s.vibrar_ate.filter(|v| *v > agora) {
+                    v - agora + Duration::from_millis(5)
+                } else {
+                    Duration::from_secs(1)
+                }
+            };
+            if !primeiro && tokio::time::timeout(espera, aviso.changed()).await.is_ok() {
+                // junta várias mudanças seguidas (barra arrastada, driver escrevendo) num envio só
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let cfg = self.cfg.read().await.clone();
+            let modo = self.modo_nome().await;
+            let (nivel, anim, vibrando, forcar) = {
+                let mut s = self.saida.lock().unwrap();
+                let t = s.trans.map(|t| t.elapsed());
+                let nivel = t.map(crate::dualsense::nivel_transicao).unwrap_or(1.0);
+                let anim = t.is_some_and(|t| t < crate::dualsense::TRANSICAO + Duration::from_millis(100));
+                let vibrando = s.vibrar_ate.is_some_and(|v| v > std::time::Instant::now());
+                (nivel, anim, vibrando, std::mem::take(&mut s.forcar))
+            };
+            // DualSense puro com jogo aberto: luz e LEDs são do jogo
+            if modo == "nenhuma" && !anim && !forcar && !vibrando && !parar_vibracao && !primeiro {
+                if self.jogos.atual(&cfg.por_jogo).await.is_some() {
+                    continue;
+                }
+            }
+            let vibrar = if vibrando { Some(true) } else if parar_vibracao { Some(false) } else { None };
+            parar_vibracao = vibrando;
+            let k = cfg.intensidade as f64 / 100.0 * nivel;
+            let r = crate::dualsense::relatorio(bluetooth, seq, cor_hex(cfg.cor_do_modo(&modo)), k, cfg.leds_jogador, vibrar, primeiro);
+            primeiro = false;
+            seq = (seq + 1) & 0x0f;
+            use std::io::Write;
+            if f.write_all(&r).is_err() {
+                return; // desconectou
+            }
+        }
     }
 
     /// As mudanças de config feitas pelo atalho do controle (o serviço grava).
@@ -371,25 +495,13 @@ impl Gerente {
         *self.cfg.write().await = cfg.clone();
         let _ = self.mudou_tx.send(cfg.clone());
         let _ = self.acordar.send(());
+        // confirmação: vibração curta; se o modo mudou, a barra apaga e volta respirando
+        self.saida.lock().unwrap().vibrar_ate = Some(std::time::Instant::now() + Duration::from_millis(180));
+        self.mandar_luz(true);
         let _ = tokio::process::Command::new("notify-send")
             .args(["-a", "Control Center", "-i", "input-gaming", "-t", "2500", "Controle", &texto])
             .status()
             .await;
-        // confirmação na luz: apaga e volta respirando (enquanto isso o controle virtual troca)
-        let lista: Vec<Controle> = self.lista.read().await.iter().filter(|c| c.tipo.tem_luz()).cloned().collect();
-        let (cor, int) = (cor_hex(&cfg.cor), cfg.intensidade);
-        for c in &lista {
-            pintar(c, cor, 0);
-        }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        for i in 1..=24 {
-            let x = i as f64 / 24.0;
-            let k = (1.0 - (std::f64::consts::PI * x).cos()) / 2.0;
-            for c in &lista {
-                pintar(c, cor, (int as f64 * k).round() as u8);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
     }
 
     /// Começa a vigiar o atalho dos DualSense que acabaram de aparecer.
@@ -400,10 +512,14 @@ impl Gerente {
             let Some(h) = c.hidraw.clone() else { continue };
             if v.insert(c.id.clone()) {
                 let (tx, vig, id) = (self.atalho_tx.clone(), self.vigiados.clone(), c.id.clone());
+                let (saida, aviso) = (self.saida.clone(), (*self.aviso).clone());
+                let h2 = h.clone();
                 tokio::spawn(async move {
-                    let _ = tokio::task::spawn_blocking(move || vigiar_atalho(h, tx)).await;
+                    let _ = tokio::task::spawn_blocking(move || vigiar_atalho(h2, tx, saida, aviso)).await;
                     vig.lock().await.remove(&id);
                 });
+                let (eu, bt) = (self.clone(), c.conexao == "bluetooth");
+                tokio::spawn(async move { eu.escrever_dualsense(h, bt).await });
             }
         }
     }
@@ -420,6 +536,20 @@ impl Gerente {
 
     /// Começa, troca ou para a emulação de cada controle conforme o modo desejado.
     async fn acertar_emulacao(&self) {
+        let nome = self.modo_nome().await;
+        let mudou = {
+            let mut s = self.saida.lock().unwrap();
+            let mudou = s.ultimo_modo.as_ref().is_some_and(|m| *m != nome);
+            if mudou {
+                s.trans = Some(std::time::Instant::now());
+            }
+            s.ultimo_modo = Some(nome);
+            mudou
+        };
+        if mudou {
+            self.mandar_luz(true);
+            self.pintar_ds4().await;
+        }
         let modo = self.modo_desejado().await;
         let lista = self.lista.read().await.clone();
         let mut em = self.emulacoes.lock().await;
@@ -438,9 +568,9 @@ impl Gerente {
                 continue;
             }
             let Some(ev) = c.evento.clone() else { continue };
-            let (tipo, erro) = (c.tipo, self.erro.clone());
+            let (tipo, erro, touch) = (c.tipo, self.erro.clone(), c.touchpad.clone());
             let tarefa = tokio::spawn(async move {
-                if let Err(e) = crate::emulacao::emular(ev, tipo, modo).await {
+                if let Err(e) = crate::emulacao::emular(ev, touch, tipo, modo).await {
                     // controle desconectado é normal; o resto o painel mostra
                     if e.raw_os_error() != Some(19) {
                         *erro.write().await = Some(format!("Emulação: {e}"));
@@ -470,10 +600,10 @@ impl Gerente {
                 let novos = tokio::task::spawn_blocking(detectar).await.unwrap_or_default();
                 let antigos: Vec<String> = eu.lista.read().await.iter().map(|c| c.id.clone()).collect();
                 let cfg = eu.cfg.read().await.clone();
-                for c in novos.iter().filter(|c| c.tipo.tem_luz() && !antigos.contains(&c.id)) {
+                for c in novos.iter().filter(|c| c.tipo == Tipo::DualShock4 && !antigos.contains(&c.id)) {
                     // o driver acende a luz azul ao conectar: espera ele terminar antes de pintar
                     tokio::time::sleep(Duration::from_millis(800)).await;
-                    pintar(c, cor_hex(&cfg.cor), cfg.intensidade);
+                    pintar(c, cor_hex(cfg.cor_do_modo(&eu.modo_nome().await)), cfg.intensidade);
                 }
                 eu.vigiar_atalhos(&novos).await;
                 *eu.lista.write().await = novos;
