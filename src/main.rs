@@ -1,0 +1,3 @@
+mod tuya;
+
+fn main() {}
