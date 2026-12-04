@@ -15,9 +15,10 @@ use evdev::{
 /// O Mute do DualSense está segurado: o direcional é do atalho, não do jogo.
 pub static ATALHO_SEGURADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Controles virtuais (uinput, inclusive os desta emulação) ficam aqui no sysfs; os de verdade, não.
+/// Controles criados por uinput (os desta emulação, os da Steam...) ficam direto em /sys/devices/virtual/input.
+/// Os de verdade por Bluetooth também ficam em /sys/devices/virtual, mas dentro do uhid: esses valem.
 pub fn virtual_(sys: &std::path::Path) -> bool {
-    std::fs::canonicalize(sys).map(|p| p.starts_with("/sys/devices/virtual")).unwrap_or(false)
+    std::fs::canonicalize(sys).map(|p| p.starts_with("/sys/devices/virtual/input")).unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
