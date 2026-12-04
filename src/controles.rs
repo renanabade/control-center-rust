@@ -415,7 +415,14 @@ impl Gerente {
     /// Escreve a saída de um DualSense até ele desconectar: na conexão, a cada segundo (senão a Steam e o driver
     /// cobrem a cor), na hora de cada mudança e a ~30 quadros/s durante a transição.
     async fn escrever_dualsense(&self, hidraw: PathBuf, bluetooth: bool) {
-        let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&hidraw) else { return };
+        let mut f = match std::fs::OpenOptions::new().write(true).open(&hidraw) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("DualSense: não consegui abrir {} para a luz: {e}", hidraw.display());
+                return;
+            }
+        };
+        eprintln!("DualSense: luz por {} ({})", hidraw.display(), if bluetooth { "Bluetooth" } else { "USB" });
         let mut aviso = self.aviso.subscribe();
         let (mut seq, mut primeiro, mut parar_vibracao) = (0u8, true, false);
         loop {
@@ -457,7 +464,8 @@ impl Gerente {
             primeiro = false;
             seq = (seq + 1) & 0x0f;
             use std::io::Write;
-            if f.write_all(&r).is_err() {
+            if let Err(e) = f.write_all(&r) {
+                eprintln!("DualSense: parou de mandar a luz: {e}");
                 return; // desconectou
             }
         }
