@@ -291,13 +291,11 @@ fn vigiar_atalho(hidraw: PathBuf, tx: tokio::sync::mpsc::UnboundedSender<Atalho>
             saida.lock().unwrap().forcar = true;
             aviso.send_modify(|x| *x += 1);
         }
-        if mute && dpad != ultimo {
-            if let Some(a) = atalho_de(dpad) {
-                if tx.send(a).is_err() {
+        if mute && dpad != ultimo
+            && let Some(a) = atalho_de(dpad)
+                && tx.send(a).is_err() {
                     break;
                 }
-            }
-        }
         ultimo = dpad;
     }
     segurado.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -452,11 +450,10 @@ impl Gerente {
                 (nivel, anim, vibrando, std::mem::take(&mut s.forcar))
             };
             // DualSense puro com jogo aberto: luz e LEDs são do jogo
-            if modo == "nenhuma" && !anim && !forcar && !vibrando && !parar_vibracao && !primeiro {
-                if self.jogos.atual(&cfg.por_jogo).await.is_some() {
+            if modo == "nenhuma" && !anim && !forcar && !vibrando && !parar_vibracao && !primeiro
+                && self.jogos.atual(&cfg.por_jogo).await.is_some() {
                     continue;
                 }
-            }
             let vibrar = if vibrando { Some(true) } else if parar_vibracao { Some(false) } else { None };
             parar_vibracao = vibrando;
             let k = cfg.intensidade as f64 / 100.0 * nivel;

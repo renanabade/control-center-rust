@@ -168,15 +168,14 @@ impl Lampada {
         e.modo = if d.get("21").and_then(Value::as_str) == Some("colour") { "colour".into() } else { "white".into() };
         e.temperatura = ((num(d.get("23"), 500) as f64 / 10.0).round() as i64).clamp(0, 100) as u8;
         let mut v = 1000;
-        if let Some(hsv) = d.get("24").and_then(Value::as_str).filter(|s| s.len() == 12) {
-            if let (Ok(h), Ok(s), Ok(vv)) =
+        if let Some(hsv) = d.get("24").and_then(Value::as_str).filter(|s| s.len() == 12)
+            && let (Ok(h), Ok(s), Ok(vv)) =
                 (u16::from_str_radix(&hsv[0..4], 16), u16::from_str_radix(&hsv[4..8], 16), i64::from_str_radix(&hsv[8..12], 16))
             {
                 e.matiz = h % 360;
                 e.saturacao = s.min(1000);
                 v = vv;
             }
-        }
         let bruto = if e.modo == "colour" { v } else { num(d.get("22"), 500) };
         e.brilho = ((bruto as f64 / 10.0).round() as i64).clamp(1, 100) as u8;
         if let Some(t) = d.get("26") {

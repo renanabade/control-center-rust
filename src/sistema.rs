@@ -62,11 +62,10 @@ pub async fn monitores() -> Vec<Monitor> {
     for l in s.lines() {
         let l = l.trim();
         if l.starts_with("Display") || l.starts_with("Invalid display") {
-            if let Some(m) = atual.take() {
-                if !notebook {
+            if let Some(m) = atual.take()
+                && !notebook {
                     out.push(m);
                 }
-            }
             notebook = false;
             if l.starts_with("Display") {
                 atual = Some(Monitor::default());
@@ -83,11 +82,10 @@ pub async fn monitores() -> Vec<Monitor> {
             notebook = true;
         }
     }
-    if let Some(m) = atual {
-        if !notebook {
+    if let Some(m) = atual
+        && !notebook {
             out.push(m);
         }
-    }
     for m in &mut out {
         m.brilho = brilho_monitor(m.barramento).await;
     }

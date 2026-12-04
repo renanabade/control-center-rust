@@ -89,8 +89,8 @@ impl Vigia {
         let eu = self.clone();
         tokio::spawn(async move {
             loop {
-                if let Some(sock) = socket_eventos() {
-                    if let Ok(s) = tokio::net::UnixStream::connect(&sock).await {
+                if let Some(sock) = socket_eventos()
+                    && let Ok(s) = tokio::net::UnixStream::connect(&sock).await {
                         eu.estado.write().await.abertas = abertas().await;
                         let mut linhas = tokio::io::BufReader::new(s).lines();
                         while let Ok(Some(l)) = linhas.next_line().await {
@@ -99,7 +99,6 @@ impl Vigia {
                             }
                         }
                     }
-                }
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         });

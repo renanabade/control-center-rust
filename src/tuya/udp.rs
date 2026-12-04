@@ -61,11 +61,10 @@ pub fn ouvir(tx: mpsc::UnboundedSender<Aviso>) {
             let mut buf = vec![0u8; 2048];
             loop {
                 let Ok((n, _)) = sock.recv_from(&mut buf).await else { continue };
-                if let Some(a) = ler_aviso(&buf[..n]) {
-                    if tx.send(a).is_err() {
+                if let Some(a) = ler_aviso(&buf[..n])
+                    && tx.send(a).is_err() {
                         return;
                     }
-                }
             }
         });
     }

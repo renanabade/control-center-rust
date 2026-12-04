@@ -222,11 +222,10 @@ pub async fn emular(evento: PathBuf, touchpad: Option<PathBuf>, tipo: crate::con
             ev = async { touch.as_mut().unwrap().next_event().await }, if touch.is_some() => {
                 match ev {
                     Ok(ev) => {
-                        if let EventSummary::Key(_, KeyCode::BTN_LEFT, v) = ev.destructure() {
-                            if modo == Modo::Xbox360 {
+                        if let EventSummary::Key(_, KeyCode::BTN_LEFT, v) = ev.destructure()
+                            && modo == Modo::Xbox360 {
                                 virt.device_mut().emit(&[InputEvent::new(EventType::KEY.0, KeyCode::BTN_SELECT.0, v)])?;
                             }
-                        }
                     }
                     Err(_) => touch = None,
                 }

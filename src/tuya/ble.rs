@@ -76,13 +76,11 @@ async fn procurar(adaptador: &bluer::Adapter, addr: Address, tempo: Duration) ->
                 let mudancas = dev.events().await.ok()?;
                 pin_mut!(mudancas);
                 while let Ok(Some(DeviceEvent::PropertyChanged(prop))) = tokio::time::timeout_at(fim, mudancas.next()).await {
-                    if let DeviceProperty::ManufacturerData(m) = prop {
-                        if let Some(d) = m.get(&FABRICANTE) {
-                            if d.len() > 6 {
+                    if let DeviceProperty::ManufacturerData(m) = prop
+                        && let Some(d) = m.get(&FABRICANTE)
+                            && d.len() > 6 {
                                 return Some(d[6]);
                             }
-                        }
-                    }
                 }
                 return None;
             }
@@ -161,11 +159,10 @@ where
             pos += 1; // versão do protocolo
         }
         buf.extend_from_slice(pedaco.get(pos..).unwrap_or_default());
-        if let Some(n) = esperado {
-            if buf.len() >= n {
+        if let Some(n) = esperado
+            && buf.len() >= n {
                 break;
             }
-        }
     }
     if buf.len() < 17 {
         bail!("mensagem Bluetooth curta");

@@ -117,9 +117,9 @@ enum Destino {
 
 #[derive(Clone)]
 enum Confirma {
-    RemoverLampada(String),
-    RemoverCena(usize),
-    RemoverAgenda(usize),
+    Lampada(String),
+    Cena(usize),
+    Agenda(usize),
 }
 
 /// Uma área clicável: onde fica e a que linha pertence.
@@ -668,7 +668,7 @@ impl App {
             }
             (Linha::CenaItem(i), 'd') => {
                 let pergunta = format!("Remover a cena \"{}\"?", self.p.config.cenas[i].nome);
-                self.modal = Some(Modal::Confirmar { pergunta, acao: Confirma::RemoverCena(i) });
+                self.modal = Some(Modal::Confirmar { pergunta, acao: Confirma::Cena(i) });
             }
             (Linha::Regra(i), 'd') => {
                 if let Some((classe, _)) = self.regra(i) {
@@ -680,7 +680,7 @@ impl App {
             (Linha::AgendaItem(i), 'e') => self.ativar(Linha::AgendaItem(i)).await,
             (Linha::AgendaItem(i), 'd') => {
                 let pergunta = format!("Remover o horário {}?", self.p.config.agenda.itens[i].hora);
-                self.modal = Some(Modal::Confirmar { pergunta, acao: Confirma::RemoverAgenda(i) });
+                self.modal = Some(Modal::Confirmar { pergunta, acao: Confirma::Agenda(i) });
             }
             (Linha::LampadaCfg(i), 'b') => {
                 let l = self.p.config.lampadas[i].clone();
@@ -702,7 +702,7 @@ impl App {
                 let l = &self.p.config.lampadas[i];
                 self.modal = Some(Modal::Confirmar {
                     pergunta: format!("Remover \"{}\" do app?", l.nome),
-                    acao: Confirma::RemoverLampada(l.id.clone()),
+                    acao: Confirma::Lampada(l.id.clone()),
                 });
             }
             (Linha::LampadaCfg(i), 'e') => self.ativar(Linha::LampadaCfg(i)).await,
@@ -713,11 +713,11 @@ impl App {
 
     async fn confirmar(&mut self, a: Confirma) {
         match a {
-            Confirma::RemoverLampada(id) => self.p.config.lampadas.retain(|l| l.id != id),
-            Confirma::RemoverCena(i) => {
+            Confirma::Lampada(id) => self.p.config.lampadas.retain(|l| l.id != id),
+            Confirma::Cena(i) => {
                 self.p.config.cenas.remove(i);
             }
-            Confirma::RemoverAgenda(i) => {
+            Confirma::Agenda(i) => {
                 self.p.config.agenda.itens.remove(i);
             }
         }
@@ -1166,11 +1166,10 @@ impl App {
         let (mut ln, pos) = botoes(&t, &rot, Some(self.sub_de(Linha::Cor)), Some(atual.unwrap_or(CORES.len())), self.fo(Linha::Cor));
         // a bolinha de cada botão na própria cor
         for (i, (_, h)) in CORES.iter().enumerate() {
-            if Some(i) != atual {
-                if let Some(s) = ln.spans.get_mut(i * 2) {
+            if Some(i) != atual
+                && let Some(s) = ln.spans.get_mut(i * 2) {
                     s.style = s.style.fg(hex(h).unwrap_or(t.texto));
                 }
-            }
         }
         let nome_modo = match self.p.modo_controle.as_str() {
             "xbox360" => "Xbox 360",

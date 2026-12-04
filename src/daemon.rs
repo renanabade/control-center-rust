@@ -439,11 +439,10 @@ impl Servico {
 /// Verifica (a cada vez que o painel pede) se o firewall deixa os avisos das lâmpadas entrarem.
 fn avisos_sistema() -> Vec<String> {
     let mut v = Vec::new();
-    if let Ok(s) = std::fs::read_to_string("/etc/ufw/user.rules") {
-        if !s.contains("--dport 6666:6667") && !s.contains("--dport 6667") {
+    if let Ok(s) = std::fs::read_to_string("/etc/ufw/user.rules")
+        && !s.contains("--dport 6666:6667") && !s.contains("--dport 6667") {
             v.push("O firewall bloqueia os avisos das lâmpadas (UDP 6666/6667): elas só são achadas pela busca lenta, que demora mais. Use o botão acima.".into());
         }
-    }
     v
 }
 

@@ -69,9 +69,9 @@ pub async fn esperar_login(token: &str, user_code: &str, limite: Duration) -> Re
     let url = format!("{LOGIN_URL}/v1.0/m/life/home-assistant/qrcode/tokens/{token}?clientid={CLIENT_ID}&usercode={user_code}");
     let fim = tokio::time::Instant::now() + limite;
     while tokio::time::Instant::now() < fim {
-        if let Ok(resp) = http().get(&url).send().await {
-            if let Ok(r) = resp.json::<Value>().await {
-                if r["success"] == Value::Bool(true) {
+        if let Ok(resp) = http().get(&url).send().await
+            && let Ok(r) = resp.json::<Value>().await
+                && r["success"] == Value::Bool(true) {
                     let res = &r["result"];
                     let s = |k: &str| res[k].as_str().unwrap_or_default().to_string();
                     return Ok(Sessao {
@@ -81,8 +81,6 @@ pub async fn esperar_login(token: &str, user_code: &str, limite: Duration) -> Re
                         user_code: user_code.to_string(),
                     });
                 }
-            }
-        }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     bail!("tempo esgotado esperando a confirmação no celular")
